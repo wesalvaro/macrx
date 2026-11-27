@@ -11,7 +11,14 @@ public struct Display: Equatable, Sendable {
     public let id: DisplayID
     /// Usable area in AX coordinates (excluding menu bar and Dock).
     public let frame: CGRect
-    public init(id: DisplayID, frame: CGRect) { self.id = id; self.frame = frame }
+    /// Stable hardware identifier (`CGDisplayCreateUUIDFromDisplayID`), surviving
+    /// sleep/wake, dock/undock, resolution/rotation changes, and `CGDirectDisplayID` swaps.
+    public let uuid: String?
+    public init(id: DisplayID, frame: CGRect, uuid: String? = nil) {
+        self.id = id
+        self.frame = frame
+        self.uuid = uuid
+    }
 }
 
 public struct Workspace {
@@ -19,18 +26,22 @@ public struct Workspace {
     public var tree = Tree()
     /// The display that owns this workspace.
     public var displayID: DisplayID
-    /// Frame size of the display this workspace lived on when multiple displays were connected,
-    /// so undocking to a single display and re-docking restores the workspace to its monitor
-    /// even if displays wake up seconds apart or macOS swaps their `CGDirectDisplayID`s.
+    /// Stable hardware UUID of the display this workspace lived on when multiple displays
+    /// were connected, so undocking, transient display states, resolution/rotation changes,
+    /// and staggered re-docking restore the workspace to its exact physical monitor.
+    public var preferredDisplayUUID: String?
+    /// Frame size of that preferred display (fallback when UUIDs are unavailable or when
+    /// restoring an older layout snapshot).
     public var preferredDisplaySize: CGSize?
     /// Last focused window on this workspace.
     public var focused: WindowID?
     public var floating: Set<WindowID> = []
     public var fullscreen: WindowID?
 
-    public init(id: Int, displayID: DisplayID, preferredDisplaySize: CGSize? = nil) {
+    public init(id: Int, displayID: DisplayID, preferredDisplayUUID: String? = nil, preferredDisplaySize: CGSize? = nil) {
         self.id = id
         self.displayID = displayID
+        self.preferredDisplayUUID = preferredDisplayUUID
         self.preferredDisplaySize = preferredDisplaySize
     }
 
@@ -83,9 +94,21 @@ public struct WorkspaceModel {
 
     public var primaryDisplay: Display? { displays.first }
 
+    private static let sizeMatchTolerance: CGFloat = 100
+
+    private static func isCloseSizeMatch(_ a: CGSize, _ b: CGSize) -> Bool {
+        abs(a.width - b.width) <= sizeMatchTolerance && abs(a.height - b.height) <= sizeMatchTolerance
+    }
+
+    private static func sizeDistance(_ a: CGSize, _ b: CGSize) -> CGFloat {
+        abs(a.width - b.width) + abs(a.height - b.height)
+    }
+
     /// Updates the display list. Workspaces on vanished displays migrate to the primary display,
     /// and every display is guaranteed a visible workspace. When returning to a multi-display
-    /// setup, workspaces return to the display matching their `preferredDisplaySize`.
+    /// setup, workspaces return to their preferred display (matched by hardware UUID first,
+    /// falling back to a close frame-size match) without overwriting display affinity during
+    /// intermediate or fallback states.
     public mutating func setDisplays(_ new: [Display]) {
         displays = new
         guard let primary = new.first else {
@@ -98,29 +121,49 @@ public struct WorkspaceModel {
         if new.count > 1 {
             for (id, ws) in workspaces {
                 let current = display(ws.displayID)
-                if let pref = ws.preferredDisplaySize {
-                    func dist(_ d: Display) -> CGFloat {
-                        abs(d.frame.width - pref.width) + abs(d.frame.height - pref.height)
-                    }
-                    // Keep the workspace on its current display unless that display vanished or
-                    // another display is a closer size match to `pref`.
-                    let best: Display
-                    if let current, let candidate = new.min(by: { dist($0) < dist($1) }), dist(candidate) + 1 < dist(current) {
-                        best = candidate
-                    } else if let current {
-                        best = current
-                    } else if let candidate = new.min(by: { dist($0) < dist($1) }) {
-                        best = candidate
+                if let uuid = ws.preferredDisplayUUID {
+                    if let match = new.first(where: { $0.uuid == uuid }) {
+                        workspaces[id]!.displayID = match.id
+                    } else if let pref = ws.preferredDisplaySize,
+                              let candidate = new.filter({ Self.isCloseSizeMatch($0.frame.size, pref) })
+                                .min(by: { Self.sizeDistance($0.frame.size, pref) < Self.sizeDistance($1.frame.size, pref) }) {
+                        // Preferred physical monitor isn't connected; if another connected
+                        // monitor closely matches its size, use it without overwriting the
+                        // workspace's home UUID/size.
+                        if let current, Self.isCloseSizeMatch(current.frame.size, pref),
+                           Self.sizeDistance(current.frame.size, pref) <= Self.sizeDistance(candidate.frame.size, pref) + 1 {
+                            workspaces[id]!.displayID = current.id
+                        } else {
+                            workspaces[id]!.displayID = candidate.id
+                        }
                     } else {
-                        best = primary
+                        // Preferred monitor is not connected yet (e.g. staggered re-dock):
+                        // keep the workspace on its current display (or primary) and preserve
+                        // its preferred display affinity intact.
+                        workspaces[id]!.displayID = current?.id ?? primary.id
                     }
-                    workspaces[id]!.displayID = best.id
-                    workspaces[id]!.preferredDisplaySize = best.frame.size
-                } else if let current {
-                    workspaces[id]!.preferredDisplaySize = current.frame.size
+                } else if let pref = ws.preferredDisplaySize {
+                    let close = new.filter { Self.isCloseSizeMatch($0.frame.size, pref) }
+                    if let candidate = close.min(by: { Self.sizeDistance($0.frame.size, pref) < Self.sizeDistance($1.frame.size, pref) }) {
+                        let chosen: Display
+                        if let current, Self.isCloseSizeMatch(current.frame.size, pref),
+                           Self.sizeDistance(current.frame.size, pref) <= Self.sizeDistance(candidate.frame.size, pref) + 1 {
+                            chosen = current
+                        } else {
+                            chosen = candidate
+                        }
+                        workspaces[id]!.displayID = chosen.id
+                        if let u = chosen.uuid { workspaces[id]!.preferredDisplayUUID = u }
+                    } else {
+                        // No display closely matches `pref` (transient scaling/rotation or
+                        // preferred display hasn't woken up yet): keep `pref` intact.
+                        workspaces[id]!.displayID = current?.id ?? primary.id
+                    }
                 } else {
-                    workspaces[id]!.displayID = primary.id
-                    workspaces[id]!.preferredDisplaySize = primary.frame.size
+                    let chosen = current ?? primary
+                    workspaces[id]!.displayID = chosen.id
+                    workspaces[id]!.preferredDisplayUUID = chosen.uuid
+                    workspaces[id]!.preferredDisplaySize = chosen.frame.size
                 }
             }
         } else {
@@ -130,12 +173,21 @@ public struct WorkspaceModel {
         }
 
         var nextVisible: [DisplayID: Int] = [:]
-        for (dID, wsID) in visible {
+        // Iterate in deterministic workspace-id order; prefer populated workspaces over empty
+        // placeholders, and among equals prefer workspaces that were already on that display.
+        for (dID, wsID) in visible.sorted(by: { $0.value < $1.value }) {
             guard let ws = workspaces[wsID], ids.contains(ws.displayID) else { continue }
-            if ws.displayID == dID {
-                nextVisible[dID] = wsID
-            } else if nextVisible[ws.displayID] == nil {
-                nextVisible[ws.displayID] = wsID
+            let targetDisplay = ws.displayID
+            if let existingID = nextVisible[targetDisplay], let existing = workspaces[existingID] {
+                let candidatePopulated = !ws.isEmpty
+                let existingPopulated = !existing.isEmpty
+                if candidatePopulated && !existingPopulated {
+                    nextVisible[targetDisplay] = wsID
+                } else if candidatePopulated == existingPopulated && targetDisplay == dID {
+                    nextVisible[targetDisplay] = wsID
+                }
+            } else {
+                nextVisible[targetDisplay] = wsID
             }
         }
         visible = nextVisible
@@ -146,8 +198,9 @@ public struct WorkspaceModel {
                 visible[d.id] = existing.id
             } else {
                 let id = lowestFreeWorkspaceID()
-                let pref = new.count > 1 ? d.frame.size : nil
-                workspaces[id] = Workspace(id: id, displayID: d.id, preferredDisplaySize: pref)
+                let prefUUID = new.count > 1 ? d.uuid : nil
+                let prefSize = new.count > 1 ? d.frame.size : nil
+                workspaces[id] = Workspace(id: id, displayID: d.id, preferredDisplayUUID: prefUUID, preferredDisplaySize: prefSize)
                 visible[d.id] = id
             }
         }
@@ -252,8 +305,8 @@ public struct WorkspaceModel {
     public mutating func focusWorkspace(_ id: Int) -> WindowID? {
         if workspaces[id] == nil {
             guard let d = focusedDisplay ?? primaryDisplay?.id else { return nil }
-            let pref = displays.count > 1 ? display(d)?.frame.size : nil
-            workspaces[id] = Workspace(id: id, displayID: d, preferredDisplaySize: pref)
+            let disp = displays.count > 1 ? display(d) : nil
+            workspaces[id] = Workspace(id: id, displayID: d, preferredDisplayUUID: disp?.uuid, preferredDisplaySize: disp?.frame.size)
         }
         let ws = workspaces[id]!
         visible[ws.displayID] = id
@@ -285,8 +338,8 @@ public struct WorkspaceModel {
         guard workspace(containing: w) == nil else { return }
         if workspaces[id] == nil {
             guard let d = focusedDisplay ?? primaryDisplay?.id else { return }
-            let pref = displays.count > 1 ? display(d)?.frame.size : nil
-            workspaces[id] = Workspace(id: id, displayID: d, preferredDisplaySize: pref)
+            let disp = displays.count > 1 ? display(d) : nil
+            workspaces[id] = Workspace(id: id, displayID: d, preferredDisplayUUID: disp?.uuid, preferredDisplaySize: disp?.frame.size)
         }
         if floating {
             workspaces[id]!.floating.insert(w)
@@ -324,8 +377,9 @@ public struct WorkspaceModel {
         let wasFloating = src.floating.contains(w)
         let replacement = remove(w)
         if workspaces[id] == nil {
-            let pref = displays.count > 1 ? display(src.displayID)?.frame.size : src.preferredDisplaySize
-            workspaces[id] = Workspace(id: id, displayID: src.displayID, preferredDisplaySize: pref)
+            let prefUUID = displays.count > 1 ? display(src.displayID)?.uuid : src.preferredDisplayUUID
+            let prefSize = displays.count > 1 ? display(src.displayID)?.frame.size : src.preferredDisplaySize
+            workspaces[id] = Workspace(id: id, displayID: src.displayID, preferredDisplayUUID: prefUUID, preferredDisplaySize: prefSize)
         }
         if wasFloating {
             workspaces[id]!.floating.insert(w)
@@ -364,11 +418,18 @@ public struct WorkspaceModel {
         let source = ws.displayID
         if let otherID = visible[target.id] {
             workspaces[otherID]!.displayID = source
-            if displays.count > 1 { workspaces[otherID]!.preferredDisplaySize = display(source)?.frame.size }
+            if displays.count > 1 {
+                let srcDisp = display(source)
+                workspaces[otherID]!.preferredDisplayUUID = srcDisp?.uuid
+                workspaces[otherID]!.preferredDisplaySize = srcDisp?.frame.size
+            }
             visible[source] = otherID
         }
         workspaces[ws.id]!.displayID = target.id
-        if displays.count > 1 { workspaces[ws.id]!.preferredDisplaySize = target.frame.size }
+        if displays.count > 1 {
+            workspaces[ws.id]!.preferredDisplayUUID = target.uuid
+            workspaces[ws.id]!.preferredDisplaySize = target.frame.size
+        }
         visible[target.id] = ws.id
         focusedDisplay = target.id
         return true

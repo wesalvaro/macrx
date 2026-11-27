@@ -53,6 +53,7 @@ public indirect enum NodeSnapshot: Codable, Equatable {
 public struct WorkspaceSnapshot: Codable, Equatable {
     public var id: Int
     public var display: UInt32
+    public var displayUUID: String?
     public var displayWidth: CGFloat?
     public var displayHeight: CGFloat?
     public var visible: Bool
@@ -61,10 +62,11 @@ public struct WorkspaceSnapshot: Codable, Equatable {
     public var fullscreen: WindowID?
     public var tree: NodeSnapshot?
 
-    public init(id: Int, display: UInt32, displayWidth: CGFloat? = nil, displayHeight: CGFloat? = nil,
+    public init(id: Int, display: UInt32, displayUUID: String? = nil, displayWidth: CGFloat? = nil, displayHeight: CGFloat? = nil,
                 visible: Bool, focused: WindowID?, floating: [WindowID], fullscreen: WindowID?, tree: NodeSnapshot?) {
         self.id = id
         self.display = display
+        self.displayUUID = displayUUID
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
         self.visible = visible
@@ -131,6 +133,7 @@ extension WorkspaceModel {
     public func snapshot(bootTime: Int, now: Date = Date()) -> LayoutSnapshot {
         let wss = workspaces.values.sorted { $0.id < $1.id }.map { ws in
             WorkspaceSnapshot(id: ws.id, display: ws.displayID.raw,
+                              displayUUID: ws.preferredDisplayUUID,
                               displayWidth: ws.preferredDisplaySize?.width,
                               displayHeight: ws.preferredDisplaySize?.height,
                               visible: isVisible(ws.id),
@@ -155,7 +158,8 @@ extension WorkspaceModel {
             } else {
                 nil
             }
-            var ws = Workspace(id: w.id, displayID: DisplayID(w.display), preferredDisplaySize: pref)
+            var ws = Workspace(id: w.id, displayID: DisplayID(w.display),
+                               preferredDisplayUUID: w.displayUUID, preferredDisplaySize: pref)
             ws.tree = Tree(root: w.tree.map(Node.init))
             ws.tree.normalize()
             ws.floating = Set(w.floating)
@@ -163,7 +167,7 @@ extension WorkspaceModel {
             ws.focused = w.focused.flatMap { ws.contains($0) ? $0 : nil }
             if ws.isEmpty && !w.visible { continue }
             restored[w.id] = ws
-            if w.visible, known.contains(ws.displayID) { vis[ws.displayID] = w.id }
+            if w.visible { vis[ws.displayID] = w.id }
         }
         restore(workspaces: restored, visible: vis)
         // Visible-per-display for displays that were missing from the snapshot, migration of

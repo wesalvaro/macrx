@@ -332,25 +332,34 @@ final class WindowManager {
     }
 
     private func displaysChanged(_ d: [Display]) {
-        log("displays changed: \(d.map { "\($0.id)=\($0.frame)" }.joined(separator: ", "))")
+        log("displays changed: \(d.map { "\($0.id)[\($0.uuid.map { String($0.prefix(8)) } ?? "-")]=\($0.frame)" }.joined(separator: ", "))")
         model.setDisplays(d)
+        observedMax.removeAll()
+        let summary = model.workspaces.values
+            .sorted { $0.id < $1.id }
+            .map { "ws\($0.id)→\($0.displayID)\(model.isVisible($0.id) ? "*" : "")" }
+            .joined(separator: ", ")
+        log("workspaces after display change: \(summary)")
         invalidateAllFrames()
     }
 
     private func systemWoke() {
         displays.refresh()
         if model.displays != displays.displays {
-            model.setDisplays(displays.displays)
+            displaysChanged(displays.displays)
+        } else {
+            observedMax.removeAll()
+            invalidateAllFrames()
         }
-        invalidateAllFrames()
         for delay in [1.0, 3.0, 5.5] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
                 self.displays.refresh()
                 if self.model.displays != self.displays.displays {
-                    self.model.setDisplays(self.displays.displays)
+                    self.displaysChanged(self.displays.displays)
+                } else {
+                    self.invalidateAllFrames()
                 }
-                self.invalidateAllFrames()
             }
         }
     }

@@ -108,4 +108,40 @@ import Foundation
         #expect(s.contains("\"fixed\":723"))
         #expect(s.contains("\"flex\":1"))
     }
+
+    @Test func restoringMatchesDisplayUUIDAcrossSwappedIDsAndUpgradesLegacySnapshots() {
+        let wide = Display(id: DisplayID(3), frame: CGRect(x: 0, y: 30, width: 3840, height: 2130), uuid: "UUID-WIDE")
+        let portrait = Display(id: DisplayID(5), frame: CGRect(x: -1440, y: -292, width: 1440, height: 2530), uuid: "UUID-PORTRAIT")
+
+        var m = WorkspaceModel(displays: [wide, portrait])
+        m.add(w(1)); m.setFocused(w(1))
+        m.focusWorkspace(2)
+        m.add(w(2)); m.setFocused(w(2))
+        m.setFocusedDisplay(portrait.id)
+        m.add(w(3)); m.setFocused(w(3))
+        let snap = m.snapshot(bootTime: 1)
+
+        // Restore with swapped CGDirectDisplayIDs.
+        let wideSwapped = Display(id: DisplayID(9), frame: wide.frame, uuid: "UUID-WIDE")
+        let portraitSwapped = Display(id: DisplayID(7), frame: portrait.frame, uuid: "UUID-PORTRAIT")
+        let restored = WorkspaceModel(restoring: snap, displays: [wideSwapped, portraitSwapped])
+        #expect(restored.workspace(0)?.displayID == DisplayID(9))
+        #expect(restored.workspace(2)?.displayID == DisplayID(9))
+        #expect(restored.workspace(1)?.displayID == DisplayID(7))
+        #expect(restored.visibleWorkspace(on: DisplayID(9))?.id == 2)
+        #expect(restored.visibleWorkspace(on: DisplayID(7))?.id == 1)
+
+        // Legacy snapshot (only displayWidth/displayHeight, no displayUUID) restores by size and backfills UUID.
+        var legacySnap = snap
+        legacySnap.workspaces = legacySnap.workspaces.map {
+            var copy = $0
+            copy.displayUUID = nil
+            return copy
+        }
+        let upgraded = WorkspaceModel(restoring: legacySnap, displays: [wideSwapped, portraitSwapped])
+        #expect(upgraded.workspace(0)?.displayID == DisplayID(9))
+        #expect(upgraded.workspace(0)?.preferredDisplayUUID == "UUID-WIDE")
+        #expect(upgraded.workspace(1)?.displayID == DisplayID(7))
+        #expect(upgraded.workspace(1)?.preferredDisplayUUID == "UUID-PORTRAIT")
+    }
 }

@@ -91,27 +91,56 @@ struct AXWindow: Hashable {
         return CGRect(origin: p, size: s)
     }
 
-    /// Applies `rect` (AX coordinates). Sets size → position → size, then repeats if either
-    /// attribute was clamped against the previous value (e.g. moving across displays or tiles).
+    /// Runs `body` with `AXEnhancedUserInterface` temporarily disabled on the owning app when
+    /// it is currently enabled. Apps such as Spotify / Electron / CEF animate or clamp/drop AX
+    /// position and size writes while `AXEnhancedUserInterface` is true.
+    private func withoutEnhancedUI<T>(_ body: () -> T) -> T {
+        let app = AXUIElementCreateApplication(id.pid)
+        let attr = "AXEnhancedUserInterface"
+        let wasEnhanced = app.attribute(attr, as: Bool.self) == true
+        if wasEnhanced { _ = app.setAttribute(attr, kCFBooleanFalse) }
+        defer {
+            if wasEnhanced { _ = app.setAttribute(attr, kCFBooleanTrue) }
+        }
+        return body()
+    }
+
+    /// Applies `rect` (AX coordinates). When shrinking on either axis (e.g. moving across
+    /// differently-oriented displays like 4K landscape ↔ QHD portrait), shrinks to the
+    /// intersection size first so the window fits on both the source and target displays before
+    /// repositioning and expanding to `rect.size`, then repeats if either attribute was clamped.
     @discardableResult
     func setFrame(_ rect: CGRect) -> Bool {
-        var p = rect.origin, s = rect.size
-        guard let pv = AXValueCreate(.cgPoint, &p), let sv = AXValueCreate(.cgSize, &s) else { return false }
-        _ = element.setAttribute(kAXSizeAttribute, sv)
-        let okPos = element.setAttribute(kAXPositionAttribute, pv)
-        let okSize = element.setAttribute(kAXSizeAttribute, sv)
-        if let f = frame,
-           abs(f.minX - rect.minX) > 2 || abs(f.minY - rect.minY) > 2
-            || abs(f.width - rect.width) > 2 || abs(f.height - rect.height) > 2 {
-            _ = element.setAttribute(kAXPositionAttribute, pv)
-            _ = element.setAttribute(kAXSizeAttribute, sv)
+        withoutEnhancedUI {
+            var p = rect.origin, s = rect.size
+            guard let pv = AXValueCreate(.cgPoint, &p), let sv = AXValueCreate(.cgSize, &s) else { return false }
+            if let cur = frame {
+                if cur.width > rect.width + 2 || cur.height > rect.height + 2 {
+                    var pre = CGSize(width: min(cur.width, rect.width), height: min(cur.height, rect.height))
+                    if let preV = AXValueCreate(.cgSize, &pre) {
+                        _ = element.setAttribute(kAXSizeAttribute, preV)
+                    }
+                }
+            } else {
+                _ = element.setAttribute(kAXSizeAttribute, sv)
+            }
+            let okPos = element.setAttribute(kAXPositionAttribute, pv)
+            let okSize = element.setAttribute(kAXSizeAttribute, sv)
+            if let f = frame,
+               abs(f.minX - rect.minX) > 2 || abs(f.minY - rect.minY) > 2
+                || abs(f.width - rect.width) > 2 || abs(f.height - rect.height) > 2 {
+                _ = element.setAttribute(kAXPositionAttribute, pv)
+                _ = element.setAttribute(kAXSizeAttribute, sv)
+            }
+            return okPos && okSize
         }
-        return okPos && okSize
     }
 
     func setPosition(_ p: CGPoint) {
-        var p = p
-        if let pv = AXValueCreate(.cgPoint, &p) { _ = element.setAttribute(kAXPositionAttribute, pv) }
+        withoutEnhancedUI {
+            var p = p
+            if let pv = AXValueCreate(.cgPoint, &p) { _ = element.setAttribute(kAXPositionAttribute, pv) }
+        }
     }
 
     // MARK: Actions

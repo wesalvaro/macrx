@@ -1,4 +1,5 @@
 import AppKit
+import ColorSync
 import MacrxCore
 
 /// Publishes the connected displays as `Display` values in AX coordinates.
@@ -32,14 +33,28 @@ final class DisplayManager {
         var names: [DisplayID: String] = [:]
         for screen in NSScreen.screens {
             guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { continue }
-            let id = DisplayID(num.uint32Value)
-            result.append(Display(id: id, frame: CoordinateSpace.toAX(screen.visibleFrame)))
+            let cgID = num.uint32Value
+            let id = DisplayID(cgID)
+            result.append(Display(id: id, frame: CoordinateSpace.toAX(screen.visibleFrame), uuid: Self.displayUUID(for: cgID)))
             full[id] = CoordinateSpace.toAX(screen.frame)
             names[id] = screen.localizedName
         }
         displays = result
         fullFrames = full
         self.names = names
+    }
+
+    private static func displayUUID(for id: CGDirectDisplayID) -> String? {
+        if let cfUUID = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() {
+            return CFUUIDCreateString(nil, cfUUID) as String
+        }
+        let vendor = CGDisplayVendorNumber(id)
+        let model = CGDisplayModelNumber(id)
+        let serial = CGDisplaySerialNumber(id)
+        if vendor != 0 || model != 0 || serial != 0 {
+            return "edid:\(vendor):\(model):\(serial)"
+        }
+        return nil
     }
 
     func display(containing point: CGPoint) -> Display? {

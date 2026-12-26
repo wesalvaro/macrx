@@ -37,6 +37,10 @@ final class WindowManager {
     private var tabAnchors: [WindowID: CGRect] = [:]
     private var verifyScheduled = false
     private var lastCorrection: [WindowID: Date] = [:]
+    /// Windows for which `scheduleVerify` has already re-applied `desired` once, so an app that
+    /// accepts `setFrame` synchronously and asynchronously snaps back to a constrained size
+    /// (e.g. Qt's ~500ms aspect-ratio timer on Android Emulator) gets its settled size recorded.
+    private var verifyRetried: [WindowID: (rect: CGRect, at: Date)] = [:]
     private var lastFocusAt = Date.distantPast
     /// Timestamp when an unfocused foreground window was raised above a background window, so
     /// the resulting focus-echo notification is not mistaken for a user focus change.
@@ -279,6 +283,7 @@ final class WindowManager {
         effectiveFrames[id] = nil
         tabAnchors[id] = nil
         restackedAt[id] = nil
+        verifyRetried[id] = nil
         // Keep `observedMax`: if the window comes back it is the same window with the same limits.
         applyLayout()
         if wasFocused, let r = replacement { focus(r, warp: false) }
@@ -309,7 +314,8 @@ final class WindowManager {
             return
         }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == id.pid,
-              watcher.app(for: id.pid)?.focusedWindow?.id == id else {
+              let fw = watcher.app(for: id.pid)?.focusedWindow,
+              watcher.managedWindow(for: fw.id) == id else {
             log("ignored stale focus report \(id)")
             return
         }
@@ -370,6 +376,7 @@ final class WindowManager {
         lastApplied.removeAll()
         effectiveFrames.removeAll()
         lastCorrection.removeAll()
+        verifyRetried.removeAll()
         applyLayout()
         scheduleVerify()
         for delay in [0.5, 1.5] {
@@ -419,8 +426,8 @@ final class WindowManager {
             let order = Self.normalLayerWindowOrder()
             let fg = foregroundWindows(on: ws.displayID)
             let bgSet = backgroundWindows(on: ws.displayID, foreground: Set(fg))
-            if let topBgIndex = order.firstIndex(where: { bgSet.contains($0) }) {
-                needsRaise = order.firstIndex(of: id).map { $0 > topBgIndex } ?? true
+            if let topBgIndex = order.firstIndex(where: { bgSet.contains($0.root) }) {
+                needsRaise = order.firstIndex(where: { $0.id == id }).map { $0 > topBgIndex } ?? true
             } else {
                 needsRaise = false
             }
@@ -458,7 +465,7 @@ final class WindowManager {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 guard let self, self.model.focused == id else { return }
                 let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-                let key = app.focusedWindow?.id
+                let key = app.focusedWindow.map { self.watcher.managedWindow(for: $0.id) ?? $0.id }
                 guard front == id.pid, let key, key != id, let f = ax.frame else { return }
                 log("app kept \(key) as key window; clicking title bar of \(id)")
                 self.mouse.clickAndRestore(at: CGPoint(x: f.midX, y: f.minY + 8))
@@ -552,8 +559,11 @@ final class WindowManager {
         tabBars.setHovered(nil)
         tabBars.setBadgeHover(at: nil)
         // Respect the real z-order: a floating / dialog / unmanaged window over a tile wins.
-        // Only actual window content counts — the desktop does nothing.
-        guard let topmost = Self.topmostWindow(at: p), axWindows[topmost] != nil else { return }
+        // Only actual window content counts — the desktop does nothing. Attached child windows
+        // (e.g. a floating tool strip glued to a managed window) map to their parent window.
+        guard let hit = Self.topmostWindow(at: p),
+              let topmost = watcher.managedWindow(for: hit),
+              axWindows[topmost] != nil else { return }
         // Never hover-focus windows in another workspace or behind the top of a stack.
         guard model.isVisibleForeground(topmost) else { return }
         if topmost != model.focused {
@@ -951,15 +961,18 @@ final class WindowManager {
             }
         }
 
+        var placedAny = false
         for (id, rect) in desired {
             guard let ax = axWindows[id] else { continue }
             // Constrained windows also need re-placing when their tab moved (tabs added/removed).
             if lastApplied[id] != rect || movedAnchors.contains(id) {
                 if place(ax, in: rect) != nil {
                     lastApplied[id] = rect
+                    placedAny = true
                 }
             }
         }
+        if placedAny { scheduleVerify() }
 
         restackWindows()
         updateStatusBar()
@@ -1016,22 +1029,37 @@ final class WindowManager {
         return bg
     }
 
+    private struct LayeredWindow {
+        let id: WindowID
+        /// `id` itself for top-level windows, or the top-level WindowServer ancestor for
+        /// attached child windows (`NSWindow.addChildWindow`) that share its ordering group.
+        let root: WindowID
+    }
+
     /// Normal-layer (`kCGNormalWindowLevel`) on-screen windows in front-to-back z-order,
     /// excluding `macrx`'s own overlay/scrim panels.
-    private static func normalLayerWindowOrder() -> [WindowID] {
+    private static func normalLayerWindowOrder() -> [LayeredWindow] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return [] }
-        var out: [WindowID] = []
+        var raw: [WindowID] = []
+        var pidByCGID: [CGWindowID: pid_t] = [:]
         for info in list {
             guard (info[kCGWindowLayer as String] as? Int) == 0,
                   let pid = info[kCGWindowOwnerPID as String] as? Int32,
                   pid != ownPID,
                   let num = info[kCGWindowNumber as String] as? UInt32
             else { continue }
-            out.append(WindowID(pid: pid, cgID: num))
+            raw.append(WindowID(pid: pid, cgID: num))
+            pidByCGID[num] = pid
         }
-        return out
+        let roots = SkyLight.rootWindows(of: raw.map(\.cgID))
+        return raw.map { w in
+            if let rootCG = roots[w.cgID] {
+                return LayeredWindow(id: w, root: WindowID(pid: pidByCGID[rootCG] ?? w.pid, cgID: rootCG))
+            }
+            return LayeredWindow(id: w, root: w)
+        }
     }
 
     /// Orders every visible workspace's foreground windows above background workspaces' windows
@@ -1049,9 +1077,9 @@ final class WindowManager {
             let bgSet = backgroundWindows(on: display.id, foreground: Set(fg))
             // 1. Raise foreground tiled windows above background windows first, so floating
             //    windows raised in step 2 always end up above tiled windows.
-            if let topBgIndex = order.firstIndex(where: { bgSet.contains($0) }) {
+            if let topBgIndex = order.firstIndex(where: { bgSet.contains($0.root) }) {
                 for w in fg where !floatingSet.contains(w) {
-                    guard let fgIndex = order.firstIndex(of: w), fgIndex > topBgIndex else { continue }
+                    guard let fgIndex = order.firstIndex(where: { $0.id == w }), fgIndex > topBgIndex else { continue }
                     if w == model.focused {
                         if floatingSet.contains(where: { axWindows[$0] != nil }) {
                             _ = SkyLight.focus(pid: w.pid, windowID: w.cgID)
@@ -1078,9 +1106,9 @@ final class WindowManager {
                     belowFloating = bgSet.union(ws.tree.allStacks.compactMap(\.topWindow))
                 }
                 let currentOrder = didRaiseUnfocused ? Self.normalLayerWindowOrder() : order
-                if let topBelowIndex = currentOrder.firstIndex(where: { belowFloating.contains($0) }) {
+                if let topBelowIndex = currentOrder.firstIndex(where: { belowFloating.contains($0.root) }) {
                     for w in ws.floating where axWindows[w] != nil {
-                        if let flIndex = currentOrder.firstIndex(of: w), flIndex > topBelowIndex {
+                        if let flIndex = currentOrder.firstIndex(where: { $0.id == w }), flIndex > topBelowIndex {
                             if w == model.focused {
                                 needsFocusedRaise = true
                             } else {
@@ -1123,14 +1151,14 @@ final class WindowManager {
             let bgSet = backgroundWindows(on: display.id, foreground: Set(fg))
             let frame = displays.fullFrames[display.id] ?? display.frame
             let ordering: ScrimController.Ordering
-            if let highestBg = finalOrder.first(where: { bgSet.contains($0) })?.cgID {
+            if let highestBg = finalOrder.first(where: { bgSet.contains($0.root) })?.id.cgID {
                 ordering = .above(highestBg)
             } else if fg.isEmpty {
                 ordering = .hidden
             } else {
-                let nonFocusedFg = Set(fg.filter { $0 != model.focused }.map(\.cgID))
-                let candidates = nonFocusedFg.isEmpty ? Set(fg.map(\.cgID)) : nonFocusedFg
-                if let lowestFg = finalOrder.last(where: { candidates.contains($0.cgID) })?.cgID ?? fg.first?.cgID {
+                let nonFocusedFg = Set(fg.filter { $0 != model.focused })
+                let candidates = nonFocusedFg.isEmpty ? Set(fg) : nonFocusedFg
+                if let lowestFg = finalOrder.last(where: { candidates.contains($0.root) })?.id.cgID ?? fg.first?.cgID {
                     ordering = .below(lowestFg)
                 } else {
                     ordering = .hidden
@@ -1203,42 +1231,50 @@ final class WindowManager {
         }
         noteAcceptedSize(actual.size, requested: rect.size, for: ax.id)
         if abs(actual.width - rect.width) > 2 || abs(actual.height - rect.height) > 2 {
-            var placed: CGRect
-            if ax.id == model.focused {
-                // Focused: go straight to where `bringConstrainedWindowToPointer` would put it
-                // (centred on the pointer if it's in the tile, else the tile centre), so the
-                // window doesn't hop from under its tab to the pointer in two steps.
-                let p = mouse.location
-                let target = rect.contains(p) ? p : rect.center
-                placed = Self.centered(size: actual.size, on: target, within: rect)
-            } else if let tab = tabAnchors[ax.id] {
-                // In a tab group: sit directly beside its tab (clamped to the tile), so moving the
-                // pointer from the tab into the tile lands on this window rather than the one behind it.
-                let x = min(max(tab.midX - actual.width / 2, rect.minX), max(rect.minX, rect.maxX - actual.width))
-                let y = config.tabBar.position == .bottom ? rect.maxY - actual.height : rect.minY
-                placed = CGRect(x: x, y: y, width: actual.width, height: actual.height)
-            } else {
-                placed = CGRect(x: rect.midX - actual.width / 2, y: rect.midY - actual.height / 2,
-                                width: actual.width, height: actual.height)
-            }
-            // An axis the app made *larger* than the tile (minimum size) is anchored to the
-            // tile's leading edge and kept on screen: the overflow spills over the neighbour
-            // towards the display interior rather than off the edge, and never leaves a strip
-            // of desktop beside the tile.
-            if let screen = displays.display(containing: rect.center)?.frame {
-                if actual.width > rect.width + 2 {
-                    placed.origin.x = min(max(rect.minX, screen.minX), max(screen.minX, screen.maxX - actual.width))
-                }
-                if actual.height > rect.height + 2 {
-                    placed.origin.y = min(max(rect.minY, screen.minY), max(screen.minY, screen.maxY - actual.height))
-                }
-            }
-            ax.setPosition(placed.origin)
-            effectiveFrames[ax.id] = placed
-            return placed
+            return positionConstrained(ax, actualSize: actual.size, in: rect)
         }
         effectiveFrames[ax.id] = nil
         return rect
+    }
+
+    /// Positions a window whose achieved size differs from its tile `rect` (centered / anchored
+    /// under its tab, with oversized axes anchored to the tile's leading edge on screen) and
+    /// records the resulting `effectiveFrames` entry.
+    @discardableResult
+    private func positionConstrained(_ ax: AXWindow, actualSize actual: CGSize, in rect: CGRect) -> CGRect {
+        var placed: CGRect
+        if ax.id == model.focused {
+            // Focused: go straight to where `bringConstrainedWindowToPointer` would put it
+            // (centred on the pointer if it's in the tile, else the tile centre), so the
+            // window doesn't hop from under its tab to the pointer in two steps.
+            let p = mouse.location
+            let target = rect.contains(p) ? p : rect.center
+            placed = Self.centered(size: actual, on: target, within: rect)
+        } else if let tab = tabAnchors[ax.id] {
+            // In a tab group: sit directly beside its tab (clamped to the tile), so moving the
+            // pointer from the tab into the tile lands on this window rather than the one behind it.
+            let x = min(max(tab.midX - actual.width / 2, rect.minX), max(rect.minX, rect.maxX - actual.width))
+            let y = config.tabBar.position == .bottom ? rect.maxY - actual.height : rect.minY
+            placed = CGRect(x: x, y: y, width: actual.width, height: actual.height)
+        } else {
+            placed = CGRect(x: rect.midX - actual.width / 2, y: rect.midY - actual.height / 2,
+                            width: actual.width, height: actual.height)
+        }
+        // An axis the app made *larger* than the tile (minimum size) is anchored to the
+        // tile's leading edge and kept on screen: the overflow spills over the neighbour
+        // towards the display interior rather than off the edge, and never leaves a strip
+        // of desktop beside the tile.
+        if let screen = displays.display(containing: rect.center)?.frame {
+            if actual.width > rect.width + 2 {
+                placed.origin.x = min(max(rect.minX, screen.minX), max(screen.minX, screen.maxX - actual.width))
+            }
+            if actual.height > rect.height + 2 {
+                placed.origin.y = min(max(rect.minY, screen.minY), max(screen.minY, screen.maxY - actual.height))
+            }
+        }
+        ax.setPosition(placed.origin)
+        effectiveFrames[ax.id] = placed
+        return placed
     }
 
     /// Records the size an app actually accepted. An axis that came back smaller than requested
@@ -1273,23 +1309,70 @@ final class WindowManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self else { return }
             self.verifyScheduled = false
+            guard !self.mouse.isPrimaryButtonDown, self.userResizing.isEmpty, self.userMoving.isEmpty else { return }
             let now = Date()
+            let asyncCapWindow: TimeInterval = 2.0
+            var asyncClamped: [(id: WindowID, ax: AXWindow, size: CGSize, desired: CGRect)] = []
+            var needsFollowUp = false
             for (id, desired) in self.desiredFrames {
                 guard let ax = self.axWindows[id], let have = ax.frame else { continue }
                 let want = self.effectiveFrames[id] ?? desired
                 let off = abs(have.minX - want.minX) + abs(have.minY - want.minY)
                     + abs(have.width - want.width) + abs(have.height - want.height)
-                guard off > 2 else { continue }
+                guard off > 2 else {
+                    // Only expire a pending async-cap watch once its window has elapsed — an app
+                    // with a debounced resize timer (e.g. Qt's 500ms timer) still matches `want`
+                    // during an early 250ms check before snapping back.
+                    if let r = self.verifyRetried[id], r.rect != desired || now.timeIntervalSince(r.at) >= asyncCapWindow {
+                        self.verifyRetried[id] = nil
+                    }
+                    continue
+                }
+                let sizeDiff = abs(have.width - desired.width) > 2 || abs(have.height - desired.height) > 2
+                // If we already retried `desired` once recently and the app asynchronously snapped
+                // back to a different size, record its settled size instead of fighting it.
+                if let r = self.verifyRetried[id], r.rect == desired,
+                   now.timeIntervalSince(r.at) < asyncCapWindow, sizeDiff {
+                    self.verifyRetried[id] = nil
+                    self.noteAcceptedSize(have.size, requested: desired.size, for: id)
+                    asyncClamped.append((id, ax, have.size, desired))
+                    continue
+                }
                 // Avoid fighting apps that enforce a minimum size: at most one correction per second.
                 if let last = self.lastCorrection[id], now.timeIntervalSince(last) < 1 { continue }
                 self.lastCorrection[id] = now
-                if self.place(ax, in: desired) != nil {
+                if let placed = self.place(ax, in: desired) {
                     self.lastApplied[id] = desired
+                    if sizeDiff, self.effectiveFrames[id] == nil, placed == desired {
+                        // `place` saw `desired` synchronously, but the app previously drifted from it;
+                        // remember this retry so an async snap-back (via AX notification or fallback
+                        // timer) is recognized as a size cap.
+                        self.verifyRetried[id] = (desired, now)
+                        needsFollowUp = true
+                    } else {
+                        self.verifyRetried[id] = nil
+                    }
                 }
             }
             if self.relayoutPending {
                 log("size caps changed on verify; re-laying out")
                 self.applyLayout()
+            }
+            for entry in asyncClamped {
+                // Only adjust windows whose tile didn't change during `applyLayout()`.
+                guard let rect = self.desiredFrames[entry.id], rect == entry.desired else { continue }
+                if abs(entry.size.width - rect.width) > 2 || abs(entry.size.height - rect.height) > 2 {
+                    self.positionConstrained(entry.ax, actualSize: entry.size, in: rect)
+                } else {
+                    self.effectiveFrames[entry.id] = nil
+                }
+            }
+            if needsFollowUp {
+                // Fallback check in case an async-clamping app snaps back without firing
+                // `kAXWindowResizedNotification` (delayed past Qt's ~500ms debounce timer).
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    self?.scheduleVerify()
+                }
             }
         }
     }

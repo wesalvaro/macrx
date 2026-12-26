@@ -111,6 +111,17 @@ final class WindowWatcher {
 
     func app(for pid: pid_t) -> AXApp? { apps[pid] }
 
+    /// Resolves `id` to the managed window it represents: `id` itself if managed, or its
+    /// top-level WindowServer ancestor if `id` is an unmanaged attached child window.
+    func managedWindow(for id: WindowID) -> WindowID? {
+        if windows[id] != nil { return id }
+        let rootCG = SkyLight.rootWindow(of: id.cgID)
+        guard rootCG != id.cgID else { return nil }
+        let samePID = WindowID(pid: id.pid, cgID: rootCG)
+        if windows[samePID] != nil { return samePID }
+        return windows.keys.first { $0.cgID == rootCG }
+    }
+
     // MARK: Apps
 
     private func track(_ running: NSRunningApplication, attempt: Int) {
@@ -166,21 +177,38 @@ final class WindowWatcher {
     }
 
     private func appActivated(_ pid: pid_t) {
-        guard let app = apps[pid], let fw = app.focusedWindow, windows[fw.id] != nil else { return }
-        onEvent?(.focused(fw.id))
+        guard let app = apps[pid], let fw = app.focusedWindow,
+              let id = managedWindow(for: fw.id) else { return }
+        onEvent?(.focused(id))
     }
 
     // MARK: Windows
 
     private func register(_ w: AXWindow, app: AXApp) {
         guard windows[w.id] == nil, w.role == kAXWindowRole, !w.isMinimized,
-              Self.managedSubroles.contains(w.subrole), w.isNormalLevel else { return }
+              Self.managedSubroles.contains(w.subrole), w.isNormalLevel, !w.isAttachedChild else { return }
         windows[w.id] = w
         elementToID[w.element] = w.id
         if let obs = observers[app.pid] {
             for n in Self.windowNotifications { obs.add(n, to: w.element) }
         }
         onEvent?(.created(w, app: app))
+        // An app may create a tool/accessory window just before its main window and attach it
+        // once the main window appears; drop any sibling that is now an attached child.
+        pruneAttachedChildren(pid: app.pid)
+    }
+
+    /// Drops any managed windows (optionally restricted to `pid`) that have become attached as
+    /// WindowServer child windows (`NSWindow.addChildWindow`) since they were registered.
+    private func pruneAttachedChildren(pid: pid_t? = nil) {
+        let candidates = pid.map { p in windows.keys.filter { $0.pid == p } } ?? Array(windows.keys)
+        guard !candidates.isEmpty else { return }
+        let parents = SkyLight.parentWindows(of: candidates.map(\.cgID))
+        for id in candidates {
+            guard let parent = parents[id.cgID] else { continue }
+            log("unmanaging attached child window \(id) (parent \(parent))")
+            unregister(id)
+        }
     }
 
     private func unregister(_ id: WindowID) {
@@ -202,12 +230,15 @@ final class WindowWatcher {
             guard let app = apps[pid], let w = AXWindow(element: element) else { return }
             register(w, app: app)
         case kAXFocusedWindowChangedNotification:
-            if let id = elementToID[element] ?? AXWindow(element: element).map(\.id), windows[id] != nil {
+            if let raw = elementToID[element] ?? AXWindow(element: element).map(\.id),
+               let id = managedWindow(for: raw) {
                 onEvent?(.focused(id))
             } else if let app = apps[pid], let w = AXWindow(element: element) {
                 // Focused a window we hadn't seen yet (e.g. created before AX was ready).
                 register(w, app: app)
-                onEvent?(.focused(w.id))
+                if let id = managedWindow(for: w.id) {
+                    onEvent?(.focused(id))
+                }
             }
         case kAXTitleChangedNotification:
             if let id = elementToID[element] { onEvent?(.titleChanged(id)) }
@@ -243,6 +274,7 @@ final class WindowWatcher {
                 if w.isMinimized || !Self.windowServerKnows(id.cgID) { unregister(id) }
             }
         }
+        pruneAttachedChildren()
         for running in NSWorkspace.shared.runningApplications where apps[running.processIdentifier] == nil {
             track(running, attempt: 5)  // single attempt; the timer will retry
         }

@@ -74,6 +74,13 @@ struct AXWindow: Hashable {
         return layer == kCGNormalWindowLevel
     }
 
+    /// `true` if the window is attached as a child of another window (`NSWindow.addChildWindow`)
+    /// in WindowServer. Child windows share their parent's ordering group and move with it, so
+    /// they cannot be tiled or z-ordered independently (e.g. Android Emulator's side toolbar).
+    var isAttachedChild: Bool {
+        SkyLight.parentWindow(of: id.cgID) != nil
+    }
+
     /// `false` for fixed-size windows (Calculator, many utility windows).
     var isResizable: Bool {
         var settable: DarwinBoolean = false
